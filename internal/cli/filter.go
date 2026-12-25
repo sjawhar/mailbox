@@ -36,7 +36,7 @@ func filterName(f *filter.Filter) string {
 // startBulkFilter resolves the requested filter before spending the write
 // credential. Keeping this order centralized prevents unknown filter names
 // from invoking a write helper.
-func (cc *cmdCtx) startBulkFilter() (string, *auth.Source, *gmail.Client, *filter.Filter, int) {
+func (cc *cmdCtx) startBulkFilter() (string, *auth.Source, gmailClient, *filter.Filter, int) {
 	if err := cc.loadConfig(); err != nil {
 		return "", nil, nil, nil, cc.runtimeError("", nil, err)
 	}
@@ -53,7 +53,7 @@ func (cc *cmdCtx) startBulkFilter() (string, *auth.Source, *gmail.Client, *filte
 
 // collectFilteredInbox completes one ordered inbox traversal and hydrates its
 // deduplicated selection before any mutation is sent.
-func collectFilteredInbox(ctx context.Context, client *gmail.Client, f *filter.Filter) ([]string, error) {
+func collectFilteredInbox(ctx context.Context, client gmailClient, f *filter.Filter) ([]string, error) {
 	var ids []string
 	seen := make(map[string]struct{})
 	token := ""
@@ -112,7 +112,7 @@ type filterActionFailure struct {
 	Reason string `json:"reason"`
 }
 
-func runBulkFilter(next *cmdCtx, account string, source *auth.Source, client *gmail.Client, action, verb string, f *filter.Filter, add, remove []string, trash bool) int {
+func runBulkFilter(next *cmdCtx, account string, source *auth.Source, client gmailClient, action, verb string, f *filter.Filter, add, remove []string, trash bool) int {
 	ctx := context.Background()
 	matched, err := collectFilteredInbox(ctx, client, f)
 	if err != nil {

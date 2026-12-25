@@ -13,6 +13,7 @@ import (
 
 	"github.com/sjawhar/mailbox/internal/auth"
 	"github.com/sjawhar/mailbox/internal/gmail"
+	"github.com/sjawhar/mailbox/internal/gmailmcp"
 	"github.com/sjawhar/mailbox/internal/render"
 )
 
@@ -25,6 +26,9 @@ func runAttachment(cc *cmdCtx, args []string) int {
 	}
 	if err := requireArity(pos, 1, 2, "attachment"); err != nil {
 		return next.failUsage(err)
+	}
+	if code, refused := next.refuseOnMCP("unsupported_on_mcp", gmailmcp.ErrAttachmentUnavailable); refused {
+		return code
 	}
 	account, source, client, code := next.start()
 	if code != 0 {

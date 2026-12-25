@@ -8,6 +8,7 @@ import (
 
 	"github.com/sjawhar/mailbox/internal/auth"
 	"github.com/sjawhar/mailbox/internal/gmail"
+	"github.com/sjawhar/mailbox/internal/gmailmcp"
 	"github.com/sjawhar/mailbox/internal/render"
 )
 
@@ -18,18 +19,25 @@ func runBulk(cc *cmdCtx, action string, args []string) int {
 		return code
 	}
 	verb, remove, trash := resolveBulkOp(action)
-	if next.filterFlag != "" {
-		if len(pos) > 0 {
-			return next.failUsage(fmt.Errorf("--filter and thread ids are mutually exclusive"))
+	if next.filterFlag != "" && len(pos) > 0 {
+		return next.failUsage(fmt.Errorf("--filter and thread ids are mutually exclusive"))
+	}
+	if next.filterFlag == "" {
+		if err := requireArity(pos, 1, -1, action); err != nil {
+			return next.failUsage(err)
 		}
+	}
+	if trash {
+		if code, refused := next.refuseOnMCP("unsupported_on_mcp", gmailmcp.ErrTrashUnavailable); refused {
+			return code
+		}
+	}
+	if next.filterFlag != "" {
 		account, source, client, f, code := next.startBulkFilter()
 		if code != 0 {
 			return code
 		}
 		return runBulkFilter(next, account, source, client, action, verb, f, nil, remove, trash)
-	}
-	if err := requireArity(pos, 1, -1, action); err != nil {
-		return next.failUsage(err)
 	}
 	account, source, client, code := next.startWrite()
 	if code != 0 {
@@ -212,7 +220,7 @@ func (cc *cmdCtx) actionResult(account string, source *auth.Source, action, verb
 	return 0
 }
 
-func resolveLabel(ctx context.Context, client *gmail.Client, name string) (gmail.Label, error) {
+func resolveLabel(ctx context.Context, client gmailClient, name string) (gmail.Label, error) {
 	labels, err := client.ListLabels(ctx)
 	if err != nil {
 		return gmail.Label{}, err

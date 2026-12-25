@@ -12,6 +12,7 @@ import (
 
 	"github.com/sjawhar/mailbox/internal/auth"
 	"github.com/sjawhar/mailbox/internal/gmail"
+	"github.com/sjawhar/mailbox/internal/gmailmcp"
 	"github.com/sjawhar/mailbox/internal/refs"
 	"github.com/sjawhar/mailbox/internal/render"
 	"github.com/sjawhar/mailbox/internal/send"
@@ -55,6 +56,12 @@ const sendWorkflow = "Start with the dry run, copy its --message value, then add
 
 //go:generate go run github.com/sjawhar/mailbox/cmd/skillgen -out ../../skills/using-mailbox/SKILL.md
 
+// mcpUnavailable is the help sentence naming why backend "mcp" refuses a
+// command, taken from the refusal it returns.
+func mcpUnavailable(refusal *gmailmcp.RefusalError) string {
+	return ` Not available on backend "mcp": ` + refusal.Reason + "."
+}
+
 func commandSpecs() []commandSpec {
 	return []commandSpec{
 		{
@@ -96,7 +103,7 @@ func commandSpecs() []commandSpec {
 			name:        "trash",
 			description: "move threads to trash",
 			usage:       "mailbox trash [--filter NAME] [--text|--json] [<thread>...]",
-			help:        "Moves one or more threads to Trash, or every inbox thread matching --filter.",
+			help:        "Moves one or more threads to Trash, or every inbox thread matching --filter." + mcpUnavailable(gmailmcp.ErrTrashUnavailable),
 			run:         func(cc *cmdCtx, args []string) int { return runBulk(cc, "trash", args) },
 		},
 		{
@@ -117,7 +124,7 @@ func commandSpecs() []commandSpec {
 			name:        "attachment",
 			description: "list or fetch message attachments",
 			usage:       "mailbox attachment [-o PATH|-o -] [--text|--json] <message-id> [filename|index]",
-			help:        "Lists a message's attachments from 'read' output, or fetches one. Listings use zero-based indexes and sanitized filenames; select an exact listed filename or zero-based index. Downloads never overwrite existing files (attachment_exists); use -o to choose another file or directory. -o - streams raw bytes to stdout and writes status to stderr, without machine-format wrapping.",
+			help:        "Lists a message's attachments from 'read' output, or fetches one. Listings use zero-based indexes and sanitized filenames; select an exact listed filename or zero-based index. Downloads never overwrite existing files (attachment_exists); use -o to choose another file or directory. -o - streams raw bytes to stdout and writes status to stderr, without machine-format wrapping." + mcpUnavailable(gmailmcp.ErrAttachmentUnavailable),
 			run:         runAttachment,
 		},
 		{
@@ -130,8 +137,8 @@ func commandSpecs() []commandSpec {
 		{
 			name:        "status",
 			description: "show configured account status",
-			usage:       "mailbox status [--text|--json]",
-			help:        "Reports configured account authentication routes, Gmail profiles, and read-cache state.",
+			usage:       "mailbox status [--date YYYY-MM-DD] [--text|--json]",
+			help:        "Reports configured account backends, authentication routes, Gmail profiles, and read-cache state. A backend \"mcp\" account shows its configured addresses in place of the profile, and its Gmail MCP request count for a Pacific date: today, or --date YYYY-MM-DD. status makes no MCP call.",
 			run:         runStatus,
 		},
 		{
@@ -156,6 +163,11 @@ func sendCommandHelp() string {
 	output.WriteString("Drafts:\n")
 	output.WriteString("  --save-draft resolves recipients and refusals, renders markdown MIME and attachments, then creates a Gmail draft. It costs a write unlock and is mutually exclusive with --send.\n")
 	output.WriteString("  --draft <draft-id> resumes a Gmail draft through the same validation and fresh attachment serialization. Its dry-run prints the draft's CURRENT message id; --send --message=<id> pins that id. A server-side edit refuses draft_changed and prints a fresh preview. On decoded success mailbox transmits through messages.send (send class), then deletes the draft (write class). A repeated 401 after reminting is a concrete send credential rejection; only an indeterminate send reports draft_send_unknown and leaves the draft intact. mailbox never calls drafts.send.\n\n")
+	output.WriteString("On backend \"mcp\":\n")
+	output.WriteString("  --draft --send is refused (" + draftSendNeedsComposeScope + "): " + gmailmcp.ErrDraftSendUnavailable.Reason + ". The --draft dry-run works.\n")
+	output.WriteString("  A reply, sent or saved with --save-draft, carries no In-Reply-To or References: it threads in your Gmail, but a recipient whose mail app threads by headers sees a new conversation. Its preview, send and --save-draft output say so.\n")
+	output.WriteString("  A forward attaches the original as original.eml (application/octet-stream), a file rather than an embedded message; a forward saved with --save-draft has no thread.\n")
+	output.WriteString("  An attached file of a composite type, such as .eml (message/*, multipart/*), is sent as application/octet-stream, keeping its filename.\n\n")
 	output.WriteString("A dry-run is the default: resolve the envelope first. " + sendWorkflow + " Reply and forward previews select the newest message unless --message selects one; --send requires --message so it pins the exact message within the named thread.\n\n")
 	output.WriteString("Refusal rules:\n")
 	for _, rule := range send.RuleDocs() {
@@ -330,39 +342,47 @@ func (cc *cmdCtx) loadConfig() error {
 	return nil
 }
 
-func (cc *cmdCtx) resolveAccountSource() (*auth.AccountConfig, *auth.Source, int) {
+func (cc *cmdCtx) resolveAccount() (*auth.AccountConfig, int) {
 	if err := cc.loadConfig(); err != nil {
-		return nil, nil, cc.runtimeError("", nil, err)
+		return nil, cc.runtimeError("", nil, err)
 	}
 	acct, err := cc.cfg.ResolveAccount(cc.accountFlag)
 	if err != nil {
-		return nil, nil, cc.runtimeError("", nil, err)
+		return nil, cc.runtimeError("", nil, err)
 	}
 	cc.acct = acct
+	return acct, 0
+}
+
+func (cc *cmdCtx) resolveAccountSource() (*auth.AccountConfig, *auth.Source, int) {
+	acct, code := cc.resolveAccount()
+	if code != 0 {
+		return nil, nil, code
+	}
 	return acct, auth.NewSource(cc.cfg, acct), 0
 }
 
-func (cc *cmdCtx) start() (string, *auth.Source, *gmail.Client, int) {
+func (cc *cmdCtx) start() (string, *auth.Source, gmailClient, int) {
 	acct, source, code := cc.resolveAccountSource()
 	if code != 0 {
 		return "", nil, nil, code
 	}
-	client := gmail.NewClient(gmail.ClientConfig{Read: source.ReadCredentials(auth.BatchAcquirer(cc.cfg, acct, auth.ClassRead)), Account: acct.Name})
+	client := newGmailClient(acct, gmail.ClientConfig{Read: source.ReadCredentials(auth.BatchAcquirer(cc.cfg, acct, auth.ClassRead)), Account: acct.Name})
 	return acct.Name, source, client, 0
 }
 
-func (cc *cmdCtx) acquireWrite(source *auth.Source) (*gmail.Client, int) {
+func (cc *cmdCtx) acquireWrite(source *auth.Source) (gmailClient, int) {
 	if _, err := source.WriteToken(context.Background(), auth.BatchAcquirer(cc.cfg, cc.acct, auth.ClassWrite)); err != nil {
 		return nil, cc.writeRuntimeError(cc.acct.Name, source, err)
 	}
-	return gmail.NewClient(gmail.ClientConfig{
+	return newGmailClient(cc.acct, gmail.ClientConfig{
 		Read:    source.ReadCredentials(auth.BatchAcquirer(cc.cfg, cc.acct, auth.ClassRead)),
 		Write:   source.WriteCredentials(),
 		Account: cc.acct.Name,
 	}), 0
 }
 
-func (cc *cmdCtx) startWrite() (string, *auth.Source, *gmail.Client, int) {
+func (cc *cmdCtx) startWrite() (string, *auth.Source, gmailClient, int) {
 	acct, source, code := cc.resolveAccountSource()
 	if code != 0 {
 		return "", nil, nil, code
@@ -371,11 +391,11 @@ func (cc *cmdCtx) startWrite() (string, *auth.Source, *gmail.Client, int) {
 		return "", nil, nil, cc.runtimeError(acct.Name, source, err)
 	}
 	credentials := source.WriteCredentials()
-	client := gmail.NewClient(gmail.ClientConfig{Read: credentials, Write: credentials, Account: acct.Name})
+	client := newGmailClient(acct, gmail.ClientConfig{Read: credentials, Write: credentials, Account: acct.Name})
 	return acct.Name, source, client, 0
 }
 
-func (cc *cmdCtx) startSend() (string, *auth.Source, *gmail.Client, int) {
+func (cc *cmdCtx) startSend() (string, *auth.Source, gmailClient, int) {
 	acct, source, code := cc.resolveAccountSource()
 	if code != 0 {
 		return "", nil, nil, code
@@ -383,7 +403,7 @@ func (cc *cmdCtx) startSend() (string, *auth.Source, *gmail.Client, int) {
 	if _, err := source.SendToken(context.Background(), auth.BatchAcquirer(cc.cfg, acct, auth.ClassSend)); err != nil {
 		return "", nil, nil, cc.sendRuntimeError(acct.Name, source, err)
 	}
-	client := gmail.NewClient(gmail.ClientConfig{
+	client := newGmailClient(acct, gmail.ClientConfig{
 		Read:    source.ReadCredentials(auth.BatchAcquirer(cc.cfg, acct, auth.ClassRead)),
 		Send:    source.SendCredentials(),
 		Account: acct.Name,
@@ -617,7 +637,7 @@ func isNumeric(value string) bool {
 	return true
 }
 
-func resolveThreadRef(ctx context.Context, client *gmail.Client, account, ref string) (string, error) {
+func resolveThreadRef(ctx context.Context, client gmailClient, account, ref string) (string, error) {
 	id, err := refs.Resolve(account, ref)
 	if err != nil {
 		return "", err
@@ -628,7 +648,7 @@ func resolveThreadRef(ctx context.Context, client *gmail.Client, account, ref st
 	return client.ResolveThreadID(ctx, id)
 }
 
-func resolveThreadRefs(ctx context.Context, client *gmail.Client, account string, values []string) ([]string, error) {
+func resolveThreadRefs(ctx context.Context, client gmailClient, account string, values []string) ([]string, error) {
 	ids := make([]string, 0, len(values))
 	for _, value := range values {
 		id, err := resolveThreadRef(ctx, client, account, value)

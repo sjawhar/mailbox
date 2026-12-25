@@ -9,6 +9,7 @@ import (
 
 	"github.com/sjawhar/mailbox/internal/auth"
 	"github.com/sjawhar/mailbox/internal/gmail"
+	"github.com/sjawhar/mailbox/internal/gmailmcp"
 	"github.com/sjawhar/mailbox/internal/render"
 	"github.com/sjawhar/mailbox/internal/send"
 )
@@ -22,6 +23,13 @@ type draftSendOptions struct {
 	sendNow             bool
 }
 
+// draftSendNeedsComposeScope is the error code of a draft send on backend
+// "mcp", refused with gmailmcp.ErrDraftSendUnavailable.
+const draftSendNeedsComposeScope = "draft_send_needs_compose_scope"
+
+// unreadPartsWarning tells the person a preview may omit parts of the draft.
+const unreadPartsWarning = "Google gives no raw form of this draft, so it may hold attachments or other parts this preview does not show"
+
 type draftChangedPayload struct {
 	Error struct {
 		Code    string               `json:"code"`
@@ -34,6 +42,11 @@ type draftChangedPayload struct {
 }
 
 func runDraftSend(cc *cmdCtx, draftID string, opts draftSendOptions) int {
+	if opts.sendNow {
+		if code, refused := cc.refuseOnMCP(draftSendNeedsComposeScope, gmailmcp.ErrDraftSendUnavailable); refused {
+			return code
+		}
+	}
 	ctx := context.Background()
 	account, source, client, code := cc.start()
 	if code != 0 {
@@ -81,10 +94,10 @@ func runDraftSend(cc *cmdCtx, draftID string, opts draftSendOptions) int {
 		return cc.renderSendRefusal(account, source, refusal)
 	}
 	envelope.TargetMessageID = draft.Message.ID
-	return cc.finishDraftSend(ctx, account, source, envelope, draftID, opts)
+	return cc.finishDraftSend(ctx, account, source, envelope, draftID, opts, draft.UnreadParts)
 }
 
-func reconstructDraft(ctx context.Context, client *gmail.Client, draft *gmail.Draft) (send.Request, send.DraftThreading, []send.Attachment, *send.Refusal, error) {
+func reconstructDraft(ctx context.Context, client gmailClient, draft *gmail.Draft) (send.Request, send.DraftThreading, []send.Attachment, *send.Refusal, error) {
 	if draft == nil || draft.Message == nil {
 		return send.Request{}, send.DraftThreading{}, nil, nil, errors.New("gmail: draft response omitted its message")
 	}
@@ -162,8 +175,8 @@ func applyDraftOverrides(request *send.Request, opts draftSendOptions) {
 	}
 }
 
-func (cc *cmdCtx) finishDraftSend(ctx context.Context, account string, source *auth.Source, envelope *send.Envelope, draftID string, opts draftSendOptions) int {
-	outbound, refusal, err := send.Finalize(envelope, nil, "")
+func (cc *cmdCtx) finishDraftSend(ctx context.Context, account string, source *auth.Source, envelope *send.Envelope, draftID string, opts draftSendOptions, unreadParts bool) int {
+	outbound, refusal, err := send.FinalizeOutbound(envelope, nil)
 	if err != nil {
 		return cc.runtimeError(account, source, err)
 	}
@@ -171,7 +184,11 @@ func (cc *cmdCtx) finishDraftSend(ctx context.Context, account string, source *a
 		return cc.renderSendRefusal(account, source, refusal)
 	}
 	if !opts.sendNow {
-		return cc.renderDraftDryRun(account, source, envelope, draftID)
+		warning := ""
+		if unreadParts {
+			warning = unreadPartsWarning
+		}
+		return cc.renderDraftDryRun(account, source, envelope, draftID, warning)
 	}
 	if opts.message != envelope.TargetMessageID {
 		return cc.renderDraftChanged(account, source, envelope, draftID, opts.message, envelope.TargetMessageID)
@@ -187,7 +204,7 @@ func (cc *cmdCtx) finishDraftSend(ctx context.Context, account string, source *a
 	var sent *gmail.SentMessage
 	sendErr, knownNotAccepted := cc.retryDraftSend(sendSource, func() error {
 		var innerErr error
-		sent, innerErr = sendClient.SendMessage(ctx, outbound, envelope.ThreadID)
+		sent, innerErr = sendClient.Send(ctx, outbound)
 		return innerErr
 	})
 	if sendErr != nil {
@@ -213,7 +230,7 @@ func (cc *cmdCtx) finishDraftSend(ctx context.Context, account string, source *a
 	warning := ""
 	if err := cc.retryWrite(source, func() error { return writeClient.DeleteDraft(ctx, draftID) }); err != nil {
 		warning = fmt.Sprintf("sent, but deleting draft %s failed: %v — delete it manually", draftID, err)
-		fmt.Fprintf(cc.stderr, "warning: %s\n", send.VisibleOneLine(warning))
+		writeWarning(cc.stderr, warning)
 	}
 	return cc.renderDraftSent(account, sendSource, envelope, draftID, sent, warning)
 }
@@ -238,12 +255,14 @@ func (cc *cmdCtx) retryDraftSend(source *auth.Source, action func() error) (erro
 	}
 }
 
-func (cc *cmdCtx) renderDraftDryRun(account string, source *auth.Source, envelope *send.Envelope, draftID string) int {
+func (cc *cmdCtx) renderDraftDryRun(account string, source *auth.Source, envelope *send.Envelope, draftID, warning string) int {
 	if cc.format() == FormatText {
 		renderDraftPreview(cc.stdout, account, envelope, draftID)
+		writeWarning(cc.stdout, warning)
 	} else {
 		payload := send.Payload(account, envelope, 0)
 		payload.DraftID = draftID
+		payload.Warning = warning
 		if err := cc.writeMachine(payload); err != nil {
 			return cc.runtimeError(account, source, wrapError("write draft preview", err))
 		}

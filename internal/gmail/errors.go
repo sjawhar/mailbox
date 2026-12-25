@@ -57,7 +57,9 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound
 }
 
-func isRateLimitError(err error) bool {
+// IsRateLimitError reports a rate-limited Gmail answer: HTTP 429, or a 403
+// whose reason is rateLimitExceeded or userRateLimitExceeded.
+func IsRateLimitError(err error) bool {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {
 		return false
@@ -83,7 +85,7 @@ func decodeAPIError(resp *http.Response) error {
 	return decodeAPIErrorBodyWithRetryAfter(
 		resp.StatusCode,
 		resp.Body,
-		retryAfterDuration(resp.Header.Get("Retry-After")),
+		RetryAfterDuration(resp.Header.Get("Retry-After")),
 	)
 }
 
@@ -107,7 +109,9 @@ func decodeAPIErrorBodyWithRetryAfter(status int, body io.Reader, retryAfter tim
 	return apiErr
 }
 
-func retryAfterDuration(value string) time.Duration {
+// RetryAfterDuration parses a Retry-After header in seconds or as an HTTP
+// date, capped at the longest rate-limit backoff delay.
+func RetryAfterDuration(value string) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0

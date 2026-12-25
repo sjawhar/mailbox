@@ -29,15 +29,18 @@ func Shapes(s1, s2, s3 string) []any {
 		statusOutput{
 			Config: s1,
 			Accounts: []statusAccount{{
-				Name:    s2,
-				Default: true,
-				Read:    statusSource{Kind: s3, Argv0: s1, Interactive: true, Label: s2},
-				Write:   statusSource{Kind: s3, Argv0: s1, Interactive: true, Label: s2},
-				Route:   s3,
-				Cache:   statusCache{Path: s1, Exists: true, Valid: true, Expiry: s2},
-				Profile: statusProfile{Email: s3},
-				Pinned:  true,
-				Error:   s1,
+				Name:        s2,
+				Default:     true,
+				Backend:     s3,
+				Read:        statusSource{Kind: s3, Argv0: s1, Interactive: true, Label: s2},
+				Write:       statusSource{Kind: s3, Argv0: s1, Interactive: true, Label: s2},
+				Route:       s3,
+				Cache:       statusCache{Path: s1, Exists: true, Valid: true, Expiry: s2},
+				Profile:     statusProfile{Email: s3},
+				Addresses:   []string{s1},
+				MCPRequests: &statusRequests{Date: s2, Count: 7},
+				Pinned:      true,
+				Error:       s1,
 			}},
 			OK: true,
 		},
@@ -165,15 +168,23 @@ type statusOutput struct {
 }
 
 type statusAccount struct {
-	Name    string        `json:"name"`
-	Default bool          `json:"default"`
-	Read    statusSource  `json:"read"`
-	Write   statusSource  `json:"write"`
-	Route   string        `json:"route"`
-	Cache   statusCache   `json:"cache"`
-	Profile statusProfile `json:"profile"`
-	Pinned  bool          `json:"pinned"`
-	Error   string        `json:"error"`
+	Name        string          `json:"name"`
+	Default     bool            `json:"default"`
+	Backend     string          `json:"backend"`
+	Read        statusSource    `json:"read"`
+	Write       statusSource    `json:"write"`
+	Route       string          `json:"route"`
+	Cache       statusCache     `json:"cache"`
+	Profile     statusProfile   `json:"profile"`
+	Addresses   []string        `json:"addresses,omitempty"`
+	MCPRequests *statusRequests `json:"mcp_requests,omitempty"`
+	Pinned      bool            `json:"pinned"`
+	Error       string          `json:"error"`
+}
+
+type statusRequests struct {
+	Date  string `json:"date"`
+	Count int    `json:"count"`
 }
 
 type statusSource struct {

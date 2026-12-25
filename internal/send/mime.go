@@ -15,17 +15,30 @@ import (
 
 // BuildMIME assembles the outbound RFC 5322 message with CRLF line endings.
 func BuildMIME(env *Envelope, original []byte, boundary string) ([]byte, error) {
-	if err := validateEnvelopeForMIME(env, original); err != nil {
-		return nil, err
-	}
-	if len(env.Attachments) == 0 {
-		if env.Mode == ModeForward {
-			return buildForwardMIME(env, original, boundary, "")
-		}
-		return buildAlternativeMIME(env, boundary)
-	}
-	message, _, err := buildMixedMIME(env, original, boundary, "")
+	message, _, err := buildMIME(env, original, boundary)
 	return message, err
+}
+
+// buildMIME is BuildMIME that also returns the rendered text/html body, so a
+// backend that sends the HTML on its own renders it once.
+func buildMIME(env *Envelope, original []byte, boundary string) ([]byte, string, error) {
+	if err := validateEnvelopeForMIME(env, original); err != nil {
+		return nil, "", err
+	}
+	html, err := RenderHTML(env.Body)
+	if err != nil {
+		return nil, "", err
+	}
+	var message []byte
+	if len(env.Attachments) == 0 && env.Mode != ModeForward {
+		message, err = buildAlternativeMIME(env, boundary, html)
+	} else {
+		message, _, err = buildMixedMIME(env, original, boundary, "", html)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return message, html, nil
 }
 
 func validateEnvelopeForMIME(env *Envelope, original []byte) error {
@@ -45,7 +58,7 @@ func validateEnvelopeForMIME(env *Envelope, original []byte) error {
 	return nil
 }
 
-func buildAlternativeMIME(env *Envelope, boundary string) ([]byte, error) {
+func buildAlternativeMIME(env *Envelope, boundary, html string) ([]byte, error) {
 	var out bytes.Buffer
 	if err := writeRecipientHeaders(&out, env); err != nil {
 		return nil, err
@@ -60,7 +73,7 @@ func buildAlternativeMIME(env *Envelope, boundary string) ([]byte, error) {
 		}
 	}
 	writeHeader(&out, "MIME-Version", "1.0")
-	body, contentType, err := alternativeBody(env.Body, boundary)
+	body, contentType, err := alternativeBody(env.Body, html, boundary)
 	if err != nil {
 		return nil, err
 	}
@@ -70,14 +83,10 @@ func buildAlternativeMIME(env *Envelope, boundary string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// alternativeBody renders markdown as the multipart/alternative pair shared
-// by compose, reply, and the forward comment part.
-func alternativeBody(markdown, boundary string) ([]byte, string, error) {
-	html, err := RenderHTML(markdown)
-	if err != nil {
-		return nil, "", err
-	}
-
+// alternativeBody writes markdown and its rendered html as the
+// multipart/alternative pair shared by compose, reply, and the forward
+// comment part.
+func alternativeBody(markdown, html, boundary string) ([]byte, string, error) {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	if boundary != "" {
@@ -111,12 +120,7 @@ func alternativeBody(markdown, boundary string) ([]byte, string, error) {
 	return body.Bytes(), `multipart/alternative; boundary="` + writer.Boundary() + `"`, nil
 }
 
-func buildForwardMIME(env *Envelope, original []byte, boundary, alternativeBoundary string) ([]byte, error) {
-	message, _, err := buildMixedMIME(env, original, boundary, alternativeBoundary)
-	return message, err
-}
-
-func buildMixedMIME(env *Envelope, original []byte, boundary, alternativeBoundary string) ([]byte, string, error) {
+func buildMixedMIME(env *Envelope, original []byte, boundary, alternativeBoundary, html string) ([]byte, string, error) {
 	var out bytes.Buffer
 	writer := multipart.NewWriter(&out)
 	if boundary != "" {
@@ -141,7 +145,7 @@ func buildMixedMIME(env *Envelope, original []byte, boundary, alternativeBoundar
 	writeHeader(&out, "Content-Type", `multipart/mixed; boundary="`+writer.Boundary()+`"`)
 	out.WriteString("\r\n")
 
-	bodyContent, bodyContentType, err := alternativeBody(env.Body, alternativeBoundary)
+	bodyContent, bodyContentType, err := alternativeBody(env.Body, html, alternativeBoundary)
 	if err != nil {
 		return nil, "", err
 	}
@@ -184,7 +188,11 @@ func buildMixedBase(env *Envelope, original []byte, boundary string) ([]byte, st
 	if err := validateEnvelopeForMIME(env, original); err != nil {
 		return nil, "", err
 	}
-	return buildMixedMIME(env, original, boundary, "")
+	html, err := RenderHTML(env.Body)
+	if err != nil {
+		return nil, "", err
+	}
+	return buildMixedMIME(env, original, boundary, "", html)
 }
 
 func writeRecipientHeaders(out *bytes.Buffer, env *Envelope) error {
@@ -228,8 +236,8 @@ func writeHeader(out *bytes.Buffer, name, value string) {
 
 func originalPartHeader() textproto.MIMEHeader {
 	return textproto.MIMEHeader{
-		"Content-Type":              {"message/rfc822"},
-		"Content-Disposition":       {`attachment; filename="original.eml"`},
+		"Content-Type":              {OriginalMIMEType},
+		"Content-Disposition":       {`attachment; filename="` + OriginalFilename + `"`},
 		"Content-Transfer-Encoding": {"base64"},
 	}
 }
