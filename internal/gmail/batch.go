@@ -58,7 +58,7 @@ func (c *Client) doBatch(ctx context.Context, op operation, items []batchItem) (
 	for {
 		outcome, err := c.doBatchRequest(ctx, creds, pending, &unauthorizedRetries)
 		if err != nil {
-			if isRateLimitError(err) && rateLimitRetries < maxRateLimitRetries {
+			if IsRateLimitError(err) && rateLimitRetries < MaxRateLimitRetries {
 				if err := c.waitForRateLimit(ctx, rateLimitRetries, retryAfter(err)); err != nil {
 					return results, terminalFailures, err
 				}
@@ -85,7 +85,7 @@ func (c *Client) doBatch(ctx context.Context, op operation, items []batchItem) (
 		if len(outcome.retryItems) == 0 {
 			return results, terminalFailures, nil
 		}
-		if rateLimitRetries == maxRateLimitRetries {
+		if rateLimitRetries == MaxRateLimitRetries {
 			for _, retryItem := range outcome.retryItems {
 				terminalFailures = append(terminalFailures, retryItem.failure)
 			}
@@ -303,10 +303,10 @@ func parseBatchResponse(resp *http.Response, items []batchItem) (batchOutcome, e
 				err: decodeAPIErrorBodyWithRetryAfter(
 					inner.StatusCode,
 					bytes.NewReader(body),
-					retryAfterDuration(inner.Header.Get("Retry-After")),
+					RetryAfterDuration(inner.Header.Get("Retry-After")),
 				),
 			}
-			if isRateLimitError(failure.err) {
+			if IsRateLimitError(failure.err) {
 				outcome.retryItems = append(outcome.retryItems, batchRetryItem{
 					item:    items[index],
 					failure: failure,

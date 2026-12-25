@@ -2,12 +2,14 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 
 	"github.com/sjawhar/mailbox/internal/auth"
 	"github.com/sjawhar/mailbox/internal/gmail"
+	"github.com/sjawhar/mailbox/internal/gmailmcp"
 	"github.com/sjawhar/mailbox/internal/send"
 )
 
@@ -175,15 +177,8 @@ func runSend(cc *cmdCtx, args []string) int {
 		if err != nil {
 			return next.runtimeError(account, source, err)
 		}
-		if messageSet {
-			target, err = client.GetMessage(ctx, message)
-			if err != nil {
-				return next.runtimeError(account, source, err)
-			}
-			if target.ThreadID != threadID {
-				return next.renderSendRefusal(account, source, send.NotInThreadRefusal(message, threadID))
-			}
-		} else {
+		targetID := message
+		if !messageSet {
 			thread, err := client.GetThread(ctx, threadID, "metadata")
 			if err != nil {
 				return next.runtimeError(account, source, err)
@@ -192,10 +187,17 @@ func runSend(cc *cmdCtx, args []string) int {
 			if newest == nil {
 				return next.runtimeError(account, source, fmt.Errorf("thread %s contains no messages", threadID))
 			}
-			target, err = client.GetMessage(ctx, newest.ID)
-			if err != nil {
-				return next.runtimeError(account, source, err)
-			}
+			targetID = newest.ID
+		}
+		target, refusal, err = readTarget(ctx, client, targetID, mode, len(to) > 0 || len(carbonCopy) > 0)
+		if err != nil {
+			return next.runtimeError(account, source, err)
+		}
+		if refusal != nil {
+			return next.renderSendRefusal(account, source, refusal)
+		}
+		if messageSet && target.ThreadID != threadID {
+			return next.renderSendRefusal(account, source, send.NotInThreadRefusal(message, threadID))
 		}
 	}
 
@@ -215,6 +217,12 @@ func runSend(cc *cmdCtx, args []string) int {
 	if refusal != nil {
 		return next.renderSendRefusal(account, source, refusal)
 	}
+	if refusal := client.CheckOutbound(envelope); refusal != nil {
+		return next.renderSendRefusal(account, source, refusal)
+	}
+	// The backend fits the attachments too, so they are set before it does.
+	envelope.Attachments = attachments
+	outboundWarning := client.PrepareOutbound(envelope)
 	if mode == send.ModeReply {
 		envelope.ThreadID = threadID
 		envelope.TargetMessageID = target.ID
@@ -224,9 +232,14 @@ func runSend(cc *cmdCtx, args []string) int {
 
 	var original []byte
 	if mode == send.ModeForward {
-		raw, err := client.GetMessageRaw(ctx, target.ID)
-		if err != nil {
-			return next.runtimeError(account, source, err)
+		// The REST backend read the target's headers only; the MCP backend
+		// read its raw form already.
+		raw := target
+		if raw.Raw == "" {
+			raw, err = client.GetMessageRaw(ctx, target.ID)
+			if err != nil {
+				return next.runtimeError(account, source, err)
+			}
 		}
 		original, err = raw.RawBytes()
 		if err != nil {
@@ -240,8 +253,7 @@ func runSend(cc *cmdCtx, args []string) int {
 		}
 		return next.renderSendRefusal(account, source, sizeRefusal)
 	}
-	envelope.Attachments = attachments
-	outbound, refusal, err := send.Finalize(envelope, original, "")
+	outbound, refusal, err := send.FinalizeOutbound(envelope, original)
 	if err != nil {
 		return next.runtimeError(account, source, err)
 	}
@@ -253,22 +265,22 @@ func runSend(cc *cmdCtx, args []string) int {
 		if code != 0 {
 			return code
 		}
-		draftThreadID := envelope.ThreadID
 		if mode == send.ModeForward {
-			draftThreadID = threadID
+			// The REST backend files a forward draft in the forwarded thread.
+			outbound.ThreadID = threadID
 		}
-		var draft *gmail.Draft
+		var draft *send.SavedDraft
 		if err := next.retryWrite(source, func() error {
 			var createErr error
-			draft, createErr = writeClient.CreateDraft(ctx, outbound, draftThreadID)
+			draft, createErr = writeClient.SaveDraft(ctx, outbound)
 			return createErr
 		}); err != nil {
 			return next.writeRuntimeError(account, source, err)
 		}
-		return next.renderDraftSaved(account, source, envelope, len(original), draft.ID)
+		return next.renderDraftSaved(account, source, envelope, len(original), draft.ID, joinWarnings(draft.Warning, outboundWarning))
 	}
 	if !*sendNow {
-		return next.renderSendResult(account, source, auth.ClassRead, envelope, len(original), nil, "", "")
+		return next.renderSendResult(account, source, auth.ClassRead, envelope, len(original), nil, "", outboundWarning)
 	}
 
 	_, sendSource, sendClient, code := next.startSend()
@@ -278,14 +290,38 @@ func runSend(cc *cmdCtx, args []string) int {
 	var sent *gmail.SentMessage
 	if err := next.retrySend(sendSource, func() error {
 		var sendErr error
-		sent, sendErr = sendClient.SendMessage(ctx, outbound, envelope.ThreadID)
+		sent, sendErr = sendClient.Send(ctx, outbound)
 		return sendErr
 	}); err != nil {
 		return next.sendRuntimeError(account, sendSource, err)
 	}
 	scope := sendSource.SendScope()
-	warning := auth.SendScopeWarning(scope, next.acct.Send.ConfigKey)
+	warning := joinWarnings(outboundWarning, auth.SendScopeWarning(scope, next.acct.Send.ConfigKey))
 	return next.renderSendResult(account, sendSource, auth.ClassSend, envelope, len(original), sent, scope, warning)
+}
+
+// readTarget reads the message a reply or forward answers, with the headers
+// recipient resolution reads. The MCP backend reads them from the message's
+// raw form, which Google gives only for a body-only message. Without it a
+// forward cannot attach the original, and a reply cannot check rule R6
+// against a Reply-To it cannot see, so both refuse; a reply that names its
+// recipients goes on with the headers get_message gives, which hold no
+// Reply-To.
+func readTarget(ctx context.Context, client gmailClient, id string, mode send.Mode, explicitRecipients bool) (*gmail.Message, *send.Refusal, error) {
+	target, err := client.GetMessage(ctx, id)
+	var noRaw *gmailmcp.RawUnavailableError
+	if !errors.As(err, &noRaw) {
+		return target, nil, err
+	}
+	if mode == send.ModeReply && explicitRecipients {
+		target, err = client.GetMessageFull(ctx, id)
+		return target, nil, err
+	}
+	consequence := "the forward cannot attach the original"
+	if mode == send.ModeReply {
+		consequence = "its Reply-To is unknown, so rule R6 cannot be checked; name the recipients with --to"
+	}
+	return nil, &send.Refusal{Code: "raw_unavailable", Message: noRaw.Error() + "; " + consequence}, nil
 }
 
 func (cc *cmdCtx) renderSendRefusal(account string, source *auth.Source, refusal *send.Refusal) int {
@@ -301,16 +337,14 @@ func (cc *cmdCtx) renderSendRefusal(account string, source *auth.Source, refusal
 func (cc *cmdCtx) renderSendResult(account string, source *auth.Source, class auth.Class, envelope *send.Envelope, forwardBytes int, sent *gmail.SentMessage, scope, warning string) int {
 	if cc.format() == FormatText {
 		send.RenderText(cc.stdout, account, envelope, forwardBytes)
-		if warning != "" {
-			fmt.Fprintf(cc.stdout, "warning: %s\n", send.VisibleOneLine(warning))
-		}
+		writeWarning(cc.stdout, warning)
 	} else {
 		payload := send.Payload(account, envelope, forwardBytes)
 		if sent != nil {
 			payload.Sent = &send.SentPayload{ID: sent.ID, ThreadID: sent.ThreadID}
 			payload.Scope = scope
-			payload.Warning = warning
 		}
+		payload.Warning = warning
 		if err := cc.writeMachine(payload); err != nil {
 			return cc.runtimeErrorForClass(account, source, wrapError("write send result", err), class)
 		}
@@ -319,17 +353,34 @@ func (cc *cmdCtx) renderSendResult(account string, source *auth.Source, class au
 	return 0
 }
 
-func (cc *cmdCtx) renderDraftSaved(account string, source *auth.Source, envelope *send.Envelope, forwardBytes int, draftID string) int {
+func (cc *cmdCtx) renderDraftSaved(account string, source *auth.Source, envelope *send.Envelope, forwardBytes int, draftID, warning string) int {
 	if cc.format() == FormatText {
 		send.RenderText(cc.stdout, account, envelope, forwardBytes)
 		fmt.Fprintf(cc.stdout, "draft: %s\n", send.VisibleOneLine(draftID))
+		writeWarning(cc.stdout, warning)
 	} else {
 		payload := send.Payload(account, envelope, forwardBytes)
 		payload.DraftID = draftID
+		payload.Warning = warning
 		if err := cc.writeMachine(payload); err != nil {
 			return cc.writeRuntimeError(account, source, wrapError("write draft result", err))
 		}
 	}
 	cc.emitCredentialDiagnostic(source, auth.ClassWrite)
 	return 0
+}
+
+// writeWarning prints a non-empty warning as one "warning:" line.
+func writeWarning(w io.Writer, warning string) {
+	if warning != "" {
+		fmt.Fprintf(w, "warning: %s\n", send.VisibleOneLine(warning))
+	}
+}
+
+// joinWarnings joins two warnings, either of which may be empty, into one.
+func joinWarnings(first, second string) string {
+	if first == "" || second == "" {
+		return first + second
+	}
+	return first + "; " + second
 }

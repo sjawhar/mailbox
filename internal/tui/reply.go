@@ -187,7 +187,7 @@ func (m app) updateReplyConfirmKey(message tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if !m.abandonPrompt || m.replyConfirmBlocked() {
 			return m, nil
 		}
-		mime, refusal, err := send.Finalize(m.reply.envelope, nil, "")
+		outbound, refusal, err := send.FinalizeOutbound(m.reply.envelope, nil)
 		if err != nil {
 			m.surfaceError(err)
 			return m, nil
@@ -197,7 +197,7 @@ func (m app) updateReplyConfirmKey(message tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.abandonPrompt = false
-		m.pendingDraft = &pendingDraft{mime: mime, threadID: m.reply.threadID}
+		m.pendingDraft = &pendingDraft{mime: outbound.MIME, threadID: m.reply.threadID}
 		return m.startClassUnlock(auth.ClassWrite)
 	case "e":
 		if !m.abandonPrompt {
@@ -209,7 +209,7 @@ func (m app) updateReplyConfirmKey(message tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.abandonPrompt || m.replyConfirmBlocked() {
 			return m, nil
 		}
-		mime, refusal, err := send.Finalize(m.reply.envelope, nil, "")
+		outbound, refusal, err := send.FinalizeOutbound(m.reply.envelope, nil)
 		if err != nil {
 			m.surfaceError(err)
 			return m, nil
@@ -218,7 +218,7 @@ func (m app) updateReplyConfirmKey(message tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.surfaceReplyRefusal(refusal)
 			return m, nil
 		}
-		m.pendingSend = &pendingSend{mime: mime, threadID: m.reply.threadID}
+		m.pendingSend = &pendingSend{mime: outbound.MIME, threadID: m.reply.threadID}
 		return m.startClassUnlock(auth.ClassSend)
 	default:
 		return m, nil

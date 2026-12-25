@@ -67,8 +67,8 @@ func NewClient(config ClientConfig) *Client {
 		account: config.Account,
 		BaseURL: baseURL,
 		HTTP:    &http.Client{Timeout: 30 * time.Second},
-		sleep:   sleepWithContext,
-		jitter:  rateLimitJitter,
+		sleep:   SleepWithContext,
+		jitter:  RateLimitJitter,
 	}
 }
 
@@ -347,7 +347,8 @@ func (c *Client) scopeMapped(err error, scope string) error {
 	return &ErrInsufficientScope{Account: c.account, Scope: scope, Err: err}
 }
 
-func uniqueIDs(ids []string) []string {
+// UniqueIDs returns ids without repeats, in first-seen order.
+func UniqueIDs(ids []string) []string {
 	seen := make(map[string]struct{}, len(ids))
 	unique := make([]string, 0, len(ids))
 	for _, id := range ids {
@@ -371,7 +372,7 @@ func (c *Client) writeThreads(ctx context.Context, op operation, ids []string, b
 	if len(ids) == 0 {
 		return threadWriteResult{}
 	}
-	ids = uniqueIDs(ids)
+	ids = UniqueIDs(ids)
 	if len(ids) == 1 {
 		return threadWriteResult{
 			err:      c.call(ctx, op, []string{ids[0]}, nil, body, nil),
@@ -495,7 +496,7 @@ func (c *Client) do(ctx context.Context, creds Credentials, method, path string,
 		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 			err := decodeAPIError(resp)
 			resp.Body.Close()
-			if !isRateLimitError(err) || rateLimitRetries == maxRateLimitRetries {
+			if !IsRateLimitError(err) || rateLimitRetries == MaxRateLimitRetries {
 				return err
 			}
 			if err := c.waitForRateLimit(ctx, rateLimitRetries, retryAfter(err)); err != nil {
@@ -525,27 +526,33 @@ func stillUnauthorizedError() error {
 }
 
 const (
-	maxRateLimitRetries     = 3
+	// MaxRateLimitRetries is how many times a rate-limited call is retried.
+	MaxRateLimitRetries     = 3
 	rateLimitRetryBaseDelay = 250 * time.Millisecond
-	rateLimitRetryMaxDelay  = rateLimitRetryBaseDelay << (maxRateLimitRetries - 1)
+	rateLimitRetryMaxDelay  = rateLimitRetryBaseDelay << (MaxRateLimitRetries - 1)
 )
 
 func (c *Client) waitForRateLimit(ctx context.Context, retry int, retryAfter time.Duration) error {
-	delay := rateLimitRetryBaseDelay << retry
-	if retryAfter > delay {
-		delay = retryAfter
-	} else {
-		jitter := c.jitter
-		if jitter == nil {
-			jitter = rateLimitJitter
-		}
-		delay += jitter(delay)
+	jitter := c.jitter
+	if jitter == nil {
+		jitter = RateLimitJitter
 	}
 	sleep := c.sleep
 	if sleep == nil {
-		sleep = sleepWithContext
+		sleep = SleepWithContext
 	}
-	return sleep(ctx, delay)
+	return sleep(ctx, RateLimitDelay(retry, retryAfter, jitter))
+}
+
+// RateLimitDelay returns the wait before rate-limit retry number retry
+// (counting from 0): the exponential backoff delay plus jitter(delay), or
+// retryAfter when the server asked for longer.
+func RateLimitDelay(retry int, retryAfter time.Duration, jitter func(time.Duration) time.Duration) time.Duration {
+	delay := rateLimitRetryBaseDelay << retry
+	if retryAfter > delay {
+		return retryAfter
+	}
+	return delay + jitter(delay)
 }
 
 func retryAfter(err error) time.Duration {
@@ -556,11 +563,13 @@ func retryAfter(err error) time.Duration {
 	return 0
 }
 
-func rateLimitJitter(delay time.Duration) time.Duration {
+// RateLimitJitter returns a random duration in [0, delay).
+func RateLimitJitter(delay time.Duration) time.Duration {
 	return time.Duration(rand.Int64N(int64(delay)))
 }
 
-func sleepWithContext(ctx context.Context, delay time.Duration) error {
+// SleepWithContext waits for delay, or returns ctx's error if ctx ends first.
+func SleepWithContext(ctx context.Context, delay time.Duration) error {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {

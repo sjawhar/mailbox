@@ -21,7 +21,7 @@ Use `mailbox` for one-shot Gmail triage commands. Run `mailbox <command> --help`
 | `label` | `mailbox label [--filter NAME] [--text\|--json] <add\|rm> <label> [<thread>...]` | add or remove a label |
 | `attachment` | `mailbox attachment [-o PATH\|-o -] [--text\|--json] <message-id> [filename\|index]` | list or fetch message attachments |
 | `drafts` | `mailbox drafts [--max N] [--text\|--json]` | list Gmail drafts |
-| `status` | `mailbox status [--text\|--json]` | show configured account status |
+| `status` | `mailbox status [--date YYYY-MM-DD] [--text\|--json]` | show configured account status |
 | `send` | `mailbox send [--attach PATH]... [--save-draft\|--send] [options]` | compose, reply, or forward mail (dry-run by default) |
 
 ### `inbox`
@@ -46,7 +46,7 @@ Removes the INBOX label from one or more threads, or every inbox thread matching
 
 ### `trash`
 
-Moves one or more threads to Trash, or every inbox thread matching --filter.
+Moves one or more threads to Trash, or every inbox thread matching --filter. Not available on backend "mcp": Google's trash_thread tool asks a person to approve every call.
 
 ### `mark`
 
@@ -58,7 +58,7 @@ Adds or removes one Gmail label on one or more threads, or every inbox thread ma
 
 ### `attachment`
 
-Lists a message's attachments from 'read' output, or fetches one. Listings use zero-based indexes and sanitized filenames; select an exact listed filename or zero-based index. Downloads never overwrite existing files (attachment_exists); use -o to choose another file or directory. -o - streams raw bytes to stdout and writes status to stderr, without machine-format wrapping.
+Lists a message's attachments from 'read' output, or fetches one. Listings use zero-based indexes and sanitized filenames; select an exact listed filename or zero-based index. Downloads never overwrite existing files (attachment_exists); use -o to choose another file or directory. -o - streams raw bytes to stdout and writes status to stderr, without machine-format wrapping. Not available on backend "mcp": Google's Gmail MCP server has no attachment download tool.
 
 ### `drafts`
 
@@ -66,7 +66,7 @@ Lists Gmail server-side drafts newest-first: draft_id, thread_id, to, subject, u
 
 ### `status`
 
-Reports configured account authentication routes, Gmail profiles, and read-cache state.
+Reports configured account backends, authentication routes, Gmail profiles, and read-cache state. A backend "mcp" account shows its configured addresses in place of the profile, and its Gmail MCP request count for a Pacific date: today, or --date YYYY-MM-DD. status makes no MCP call.
 
 ### `send`
 
@@ -83,6 +83,12 @@ Attachments:
 Drafts:
   --save-draft resolves recipients and refusals, renders markdown MIME and attachments, then creates a Gmail draft. It costs a write unlock and is mutually exclusive with --send.
   --draft <draft-id> resumes a Gmail draft through the same validation and fresh attachment serialization. Its dry-run prints the draft's CURRENT message id; --send --message=<id> pins that id. A server-side edit refuses draft_changed and prints a fresh preview. On decoded success mailbox transmits through messages.send (send class), then deletes the draft (write class). A repeated 401 after reminting is a concrete send credential rejection; only an indeterminate send reports draft_send_unknown and leaves the draft intact. mailbox never calls drafts.send.
+
+On backend "mcp":
+  --draft --send is refused (draft_send_needs_compose_scope): Google sends a draft by its id only with the gmail.compose or gmail.modify scope, and the send credential holds gmail.send; send the message with a fresh 'mailbox send' instead. The --draft dry-run works.
+  A reply, sent or saved with --save-draft, carries no In-Reply-To or References: it threads in your Gmail, but a recipient whose mail app threads by headers sees a new conversation. Its preview, send and --save-draft output say so.
+  A forward attaches the original as original.eml (application/octet-stream), a file rather than an embedded message; a forward saved with --save-draft has no thread.
+  An attached file of a composite type, such as .eml (message/*, multipart/*), is sent as application/octet-stream, keeping its filename.
 
 A dry-run is the default: resolve the envelope first. Start with the dry run, copy its --message value, then add --send to transmit that exact target. Reply and forward previews select the newest message unless --message selects one; --send requires --message so it pins the exact message within the named thread.
 

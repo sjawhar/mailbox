@@ -45,9 +45,9 @@ Run `mailbox` without a subcommand in a terminal to open the interactive TUI. Fo
 | `mailbox mark read\|unread (<ref>... \| --filter NAME)` | Mark one or more threads read or unread. |
 | `mailbox label add\|rm <name> (<ref>... \| --filter NAME)` | Add or remove a Gmail label. |
 | `mailbox attachment <message-id> [filename\|index] [-o PATH\|-o -]` | List message attachment parts, or fetch one without overwriting an existing file. |
-| `mailbox status` | Report the selected account's authentication route, Gmail profile, and cache state. |
-| `mailbox send [--to RECIPIENT] [--subject SUBJECT] [--reply THREAD] [--forward THREAD] --body BODY [--attach PATH]... [--save-draft\|--send]` | Preview a compose, reply, or forward envelope; `--save-draft` creates a Gmail draft and `--send` transmits it. |
-| `mailbox send --draft <draft-id> [overrides] [--send --message=<id>]` | Resume a Gmail server-side draft through the send pipeline. |
+| `mailbox status [--date YYYY-MM-DD]` | Report the selected account's backend, authentication route, Gmail profile (or, for a `backend = "mcp"` account, its configured addresses and Gmail MCP request count), and cache state. |
+| `mailbox send [--to RECIPIENT] [--subject SUBJECT] [--reply THREAD] [--forward THREAD] --body BODY [--attach PATH]... [--save-draft\|--send]` | Preview a compose, reply, or forward envelope; `--save-draft` creates a Gmail draft and `--send` transmits it. On `backend = "mcp"`, a reply carries no `In-Reply-To` or `References`, a forward attaches its original as `original.eml`, `application/octet-stream`, and an attached file of a composite type such as `.eml` (`message/*`, `multipart/*`) is sent as `application/octet-stream`, keeping its filename (see [Gmail MCP backend](#gmail-mcp-backend)). |
+| `mailbox send --draft <draft-id> [overrides] [--send --message=<id>]` | Resume a Gmail server-side draft through the send pipeline. On `backend = "mcp"`, the preview works and `--send` is refused. |
 | `mailbox drafts [--max N]` | List Gmail server-side drafts newest first. |
 
 `inbox` and `search` assign numbered references for the selected account. A number resolves only against that account's most recent listing; every mailbox surface resolves identifiers to threads, and a raw message ID resolves to its parent thread. The two exceptions are `send --message`, which names a message within the thread, and `attachment`, which takes the literal message ID from `read` output. JSON listings expose the durable Gmail IDs, so automation should use IDs instead of numbered references.
@@ -178,6 +178,8 @@ fallback to a bare token. A bare token with leading whitespace is invalid.
 | `write_label`, `send_label` | Optional label shown by the TUI while a credential command is awaiting approval. |
 | `credential_env_passthrough` | Per-account allow-list restored to every credential class for that account after scrubbing. Use it only for genuinely shared helper material. |
 | `read_credential_env_passthrough`, `write_credential_env_passthrough`, `send_credential_env_passthrough` | Per-account, class-private allow-lists restored only to that class's credential command. A name cannot appear in the shared list and a class list, or in two class lists. |
+| `backend` | `"rest"` (the default) calls Gmail's REST API; `"mcp"` calls Google's Gmail MCP server. See [Gmail MCP backend](#gmail-mcp-backend). |
+| `addresses` | The account's own email addresses. Required for, and allowed only on, a `backend = "mcp"` account. |
 
 The configured credential helper, not the invoking surface, is responsible for
 any approval step.
@@ -208,6 +210,35 @@ Each `[filters.NAME]` table needs at least one rule. Names match `[a-z0-9][a-z0-
 
 Rules in one filter must all match one message; a thread matches if any of its messages satisfies those rules. Matching uses decoded, unfolded header values. A value larger than 8 KiB does not match and is never truncated. Filter tables retain declaration order: that order controls `f` in the TUI and is the order used when listing configured filters. An undefined `--filter NAME` is a hard error that names the configured filters; it is never treated as an empty result.
 
+### Gmail MCP backend
+
+An account with `backend = "mcp"` makes every Gmail call through Google's Gmail MCP server, `https://gmailmcp.googleapis.com/mcp/v1`, and none to `gmail.googleapis.com`. It keeps the same credential commands and classes as the REST backend (see [Authentication](#authentication)): each command uses the class it uses on REST, so a write command such as `label` makes its reads with the write credential too, and only `send_message` uses the send credential. Each OAuth client must be one Google accepts for MCP calls (an agent-marked client in a project with the Gmail MCP service on).
+
+```toml
+[accounts.personal]
+backend   = "mcp"
+addresses = ["me@example.com", "me@alias.example.com"]  # the account's own addresses
+read_credential_cmd = ["my-token-helper", "--scopes", "gmail.readonly"]
+```
+
+The MCP server has no profile or send-as read, so `addresses` replaces them: a reply subtracts these addresses from its recipients, and a missing or empty list is a configuration error that names `accounts.<name>.addresses`. Each call is one JSON-RPC `tools/call` POST that declares form elicitation; when Google answers that a person must approve a call (`input_required`), mailbox stops with a message naming the tool and never answers the prompt.
+
+What works: `inbox`, `search`, `read`, `open`, `archive`, `mark`, `label add|rm`, `drafts`, `status` and `send` (compose, `--reply`, `--forward`, `--attach`, `--save-draft`, and the dry run, `--draft` included). What differs or does not work:
+
+| Command or feature | On `backend = "mcp"` |
+| --- | --- |
+| `attachment` | Refused: the MCP server has no attachment download tool. |
+| `trash` | Refused: Google's `trash_thread` asks a person to approve every call. |
+| TUI | Refused: the TUI supports only the REST backend; Tab skips MCP accounts. |
+| Listings and `--filter` | A listing reads at most the 5 newest messages of each thread, so a filter can miss a match in an older message. The server gives no `List-ID` header, so a `list` rule never matches. |
+| `send --reply` | mailbox reads the replied-to message in raw form to resolve recipients and the refusal rules (R6 included), then sends with `send_message` in the reply's thread, with the previewed `Re:` subject and exactly the previewed `To`, `Cc` and `Bcc`. The reply carries no `In-Reply-To` or `References`: it threads in the sender's own Gmail, but a recipient whose mail app threads by those headers sees a new conversation. The preview shows no threading headers and, like the send output, warns of this. Google gives no raw form of a message with attachments, inline images or other non-body parts: such a reply is refused unless it names its recipients with `--to` or `--cc`. A reply whose resolved `To` is empty is refused, because Google fills the empty `To` of a reply draft. |
+| `send --reply --save-draft` | Google appends the quoted original to the draft's body. Like a sent reply, the draft carries no `In-Reply-To` or `References`; its output shows neither and warns of both the quote and their absence. |
+| `send --forward` | The raw original is attached as `original.eml`, `application/octet-stream`, so the recipient sees a file attachment rather than an embedded message. It is sent with `send_message`. A forward of a message Google gives no raw form of is refused. A forward saved with `--save-draft` has no thread. |
+| `send --attach` | An attached file of a composite type such as `.eml` (`message/*`, `multipart/*`) is sent as `application/octet-stream`, keeping its filename, since Google refuses composite types. The preview and output show the type that is sent. |
+| `send --draft --send` | Refused (`draft_send_needs_compose_scope`) before any credential is acquired: Google sends an existing draft only with `gmail.compose` or `gmail.modify`, and the send credential holds `gmail.send`. Send a fresh `mailbox send` instead. The `--draft` dry run works, overrides included, and makes no write; it warns when Google gives no raw form of the draft, which may then hold parts the preview does not show. |
+
+Each MCP request adds its daily request cost (10 for `search_threads` and `list_drafts`, 1 for every other tool), retries included, to a count per account and Pacific date in `mcp-usage.json` under mailbox's state directory: `MAILBOX_STATE_DIR`, else `$XDG_STATE_HOME/mailbox`, else `~/.local/state/mailbox`. Counts are kept for 60 days. `mailbox --account NAME status` prints today's count, and `status --date YYYY-MM-DD` the count of that Pacific date.
+
 ## Authentication
 
 > **Breaking change in v0.4.0:** every use other than `MAILBOX_TOKEN` requires
@@ -218,8 +249,8 @@ Mailbox keeps credentials separate by class:
 | Class | Commands | Gmail scope |
 | --- | --- | --- |
 | Read | `inbox`, `search`, `read`, `open`, `attachment`, `drafts`, `send --draft` dry runs, `status` | `gmail.readonly` |
-| Write | `archive`, `trash`, `mark`, `label`, `send --save-draft`, post-send draft deletion, TUI draft save | `gmail.modify` |
-| Send | `send --send`, `send --draft ... --send` | `gmail.send` |
+| Write | `archive`, `trash`, `mark`, `label`, `send --save-draft`, post-send draft deletion (REST only), TUI draft save | `gmail.modify` |
+| Send | `send --send`, `send --draft ... --send` (REST only: on `backend = "mcp"` it is refused, because Google sends an existing draft only with `gmail.compose` or `gmail.modify`) | `gmail.send` |
 
 Read and write resolution is `MAILBOX_TOKEN`, then a valid read cache entry (read only), then the configured source. `MAILBOX_TOKEN` is an override for those two classes; if its scope is insufficient for a write, mailbox reports that error rather than trying another source. The read cache stores only expiring tokens. Every entry is bound to its configured source, so changing that source invalidates its cache entry.
 
@@ -232,6 +263,8 @@ Send tokens are resolved only from the configured send source, kept in memory on
 | `MAILBOX_ACCOUNT` | Selects a configured account unless `--account` is present. |
 | `MAILBOX_CACHE_DIR` | Overrides the read-token cache directory. Cache entries are readable only by the current user. |
 | `MAILBOX_TOKEN_URL` | Loopback-only test and debugging override for the token endpoint. It is scrubbed from every child process. |
+| `MAILBOX_STATE_DIR` | Overrides the state directory that holds the Gmail MCP request count. |
+| `MAILBOX_GMAIL_MCP_URL` | Test and debugging override for the Gmail MCP endpoint. |
 
 When a one-shot command needs an unavailable write credential, it exits with
 status 1 and names the configuration key and file:
@@ -271,6 +304,8 @@ For replies and forwards, `--message` selects the message within the named threa
 
 For replies, mailbox derives recipients from `Reply-To` or `From`, plus the original `To` and `Cc`, then subtracts the account's own addresses from every final `To`, `Cc`, and `Bcc` set before evaluating refusals. The account's own addresses are its profile address and its default send-as address, which is the address Gmail sends from and need not be the profile address. Other send-as addresses (often shared or group addresses), plus-tags and dot variants are not treated as self, so reply-all still addresses them. Comparison is case-insensitive on the addr-spec. When the replied-to message is the account's own, its original `To` recipients become the reply's `To`, even when its `Reply-To` names another of the account's own addresses.
 
+On `backend = "mcp"`, a reply, sent or saved with `--save-draft`, carries no `In-Reply-To` or `References`, so a recipient whose mail app threads by those headers sees a new conversation; its preview shows none and, like the send and `--save-draft` output, warns of this. A forward attaches its original as `original.eml`, `application/octet-stream`. An attached file of a composite type such as `.eml` (`message/*`, `multipart/*`) is sent as `application/octet-stream`, keeping its filename. The account's own addresses are its configured `addresses`. See [Gmail MCP backend](#gmail-mcp-backend).
+
 | Rule | Refusal |
 | --- | --- |
 | R1 | No recipients remain after resolution. |
@@ -283,15 +318,15 @@ For replies, mailbox derives recipients from `Reply-To` or `From`, plus the orig
 | R-A2 | An attachment file is empty. |
 | R-A3 | The final RFC 5322/MIME message exceeds 25,000,000 bytes. |
 
-`--save-draft` completes the same recipient resolution, refusal checks, and MIME assembly as a send, then creates a Gmail draft instead of transmitting it. It is mutually exclusive with `--send`; reply and forward drafts retain their thread.
+`--save-draft` completes the same recipient resolution, refusal checks, and MIME assembly as a send, then creates a Gmail draft instead of transmitting it. It is mutually exclusive with `--send`; reply and forward drafts retain their thread, except that on `backend = "mcp"` a forward draft has no thread, and a reply draft carries no `In-Reply-To` or `References` and gets the quoted original appended by Google.
 
-`mailbox send --draft <draft-id>` resumes a Gmail draft through the same resolver and is a dry run by default. The preview prints the draft's current message ID; `mailbox send --draft <draft-id> --send --message=<id>` pins that ID before sending. A server-side edit changes the ID and refuses with `draft_changed`, including a fresh preview. On decoded send success, mailbox sends through `messages.send` and then deletes the draft. A repeated 401 after reminting is a concrete send credential rejection; only an indeterminate send reports `draft_send_unknown` and leaves the draft intact.
+`mailbox send --draft <draft-id>` resumes a Gmail draft through the same resolver and is a dry run by default. The preview prints the draft's current message ID; `mailbox send --draft <draft-id> --send --message=<id>` pins that ID before sending. A server-side edit changes the ID and refuses with `draft_changed`, including a fresh preview. On decoded send success, mailbox sends through `messages.send` and then deletes the draft. A repeated 401 after reminting is a concrete send credential rejection; only an indeterminate send reports `draft_send_unknown` and leaves the draft intact. On `backend = "mcp"`, the dry run works, but `--send` is refused with `draft_send_needs_compose_scope` before any credential is acquired: Google sends an existing draft only with `gmail.compose` or `gmail.modify`, and the send credential holds `gmail.send`. Send a fresh `mailbox send` instead.
 
 ## Drafts
 
 `mailbox drafts [--max N]` lists Gmail drafts newest first with `draft_id`, `thread_id`, recipients, subject, and update time. Draft listing and draft resolution use the read class without an unlock; creating or deleting a draft uses the write class.
 
-Google's scope design makes `gmail.modify` send-capable via `drafts.send`; every holder of a modify credential has this today, independent of mailbox. mailbox never calls `drafts.send` — its transport has no such operation — and transmits resumed drafts only through `messages.send` under the send credential. The credential-level exposure is Google's design and is documented rather than silently accepted.
+Google's scope design makes `gmail.modify` send-capable via `drafts.send`; every holder of a modify credential has this today, independent of mailbox. mailbox never calls `drafts.send` — its transport has no such operation — and transmits resumed drafts only through `messages.send` under the send credential, on the REST backend only: on `backend = "mcp"` it does not send a resumed draft. The credential-level exposure is Google's design and is documented rather than silently accepted.
 
 ## Migrating from v0.3.0 and earlier
 

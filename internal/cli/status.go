@@ -5,21 +5,31 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/sjawhar/mailbox/internal/auth"
 	"github.com/sjawhar/mailbox/internal/gmail"
+	"github.com/sjawhar/mailbox/internal/gmailmcp"
 	"github.com/sjawhar/mailbox/internal/render"
 )
 
 func runStatus(cc *cmdCtx, args []string) int {
 	cf := cc.flags("status")
+	date := cf.fs.String("date", "", "Pacific date (YYYY-MM-DD) of the MCP request count")
 	pos, next, done, code := cc.parse(cf, args)
 	if done || code != 0 {
 		return code
 	}
 	if err := requireArity(pos, 0, 0, "status"); err != nil {
 		return next.failUsage(err)
+	}
+	requestDate := gmailmcp.PacificDate(time.Now())
+	if *date != "" {
+		if _, err := time.Parse(time.DateOnly, *date); err != nil {
+			return next.failUsage(fmt.Errorf("--date must be a date in YYYY-MM-DD form, got %q", *date))
+		}
+		requestDate = *date
 	}
 
 	if err := next.loadConfig(); err != nil {
@@ -37,40 +47,58 @@ func runStatus(cc *cmdCtx, args []string) int {
 		Accounts: make([]statusAccount, 0, len(accounts)),
 		OK:       true,
 	}
+	usage := &gmailmcp.Usage{}
+	fail := func(row statusAccount, err error) {
+		row.Error = err.Error()
+		output.OK = false
+		next.writeStatusError(row.Name, err)
+		output.Accounts = append(output.Accounts, row)
+	}
 	var diagnosticSources []*auth.Source
 	for _, acct := range accounts {
 		row := statusAccount{
 			Name:    acct.Name,
 			Default: next.isDefaultAccount(acct),
+			Backend: string(acct.Backend),
 			Read:    statusSourceOutput(acct.Read),
 			Write:   statusSourceOutput(acct.Write),
 			Pinned:  pinned,
 		}
+		mcp := acct.Backend == auth.BackendMCP
+		if mcp {
+			// The MCP server has no profile tool, and status makes no MCP
+			// call: the account's addresses and request count are local.
+			row.Addresses = acct.Addresses
+			count, err := usage.Count(acct.Name, requestDate)
+			if err != nil {
+				fail(row, err)
+				continue
+			}
+			row.MCPRequests = &statusRequests{Date: requestDate, Count: count}
+		}
 		source := auth.NewSource(next.cfg, acct)
-		client := gmail.NewClient(gmail.ClientConfig{
-			Read:    source.ReadCredentials(auth.BatchAcquirer(next.cfg, acct, auth.ClassRead)),
-			Account: acct.Name,
-		})
 
 		if _, err := source.Resolve(context.Background(), auth.BatchAcquirer(next.cfg, acct, auth.ClassRead)); err != nil {
 			row.Cache = cacheOutput(source.CacheState())
-			row.Error = err.Error()
-			output.OK = false
-			next.writeStatusError(acct.Name, err)
-			output.Accounts = append(output.Accounts, row)
+			fail(row, err)
 			continue
 		}
 		diagnosticSources = append(diagnosticSources, source)
 		row.Route = string(source.LastRoute())
 		row.Cache = cacheOutput(source.CacheState())
+		if mcp {
+			output.Accounts = append(output.Accounts, row)
+			continue
+		}
 
+		client := gmail.NewClient(gmail.ClientConfig{
+			Read:    source.ReadCredentials(auth.BatchAcquirer(next.cfg, acct, auth.ClassRead)),
+			Account: acct.Name,
+		})
 		profile, err := client.GetProfile(context.Background())
 		if err != nil {
-			row.Error = err.Error()
 			row.Profile.message = "unavailable"
-			output.OK = false
-			next.writeStatusError(acct.Name, err)
-			output.Accounts = append(output.Accounts, row)
+			fail(row, err)
 			continue
 		}
 		row.Profile.Email = profile.EmailAddress
@@ -122,13 +150,24 @@ type statusOutput struct {
 type statusAccount struct {
 	Name    string        `json:"name"`
 	Default bool          `json:"default"`
+	Backend string        `json:"backend"`
 	Read    statusSource  `json:"read"`
 	Write   statusSource  `json:"write"`
 	Route   string        `json:"route"`
 	Cache   statusCache   `json:"cache"`
 	Profile statusProfile `json:"profile"`
-	Pinned  bool          `json:"pinned"`
-	Error   string        `json:"error"`
+	// Addresses and MCPRequests describe a backend "mcp" account, whose
+	// addresses come from config in place of the Gmail profile.
+	Addresses   []string        `json:"addresses,omitempty"`
+	MCPRequests *statusRequests `json:"mcp_requests,omitempty"`
+	Pinned      bool            `json:"pinned"`
+	Error       string          `json:"error"`
+}
+
+// statusRequests is an MCP account's request cost on one Pacific date.
+type statusRequests struct {
+	Date  string `json:"date"`
+	Count int    `json:"count"`
 }
 
 type statusSource struct {
@@ -183,6 +222,7 @@ func (cc *cmdCtx) writeStatus(output io.Writer, report statusOutput) {
 		} else {
 			fmt.Fprintf(output, "account: %s\n", name)
 		}
+		fmt.Fprintf(output, "  backend: %s\n", render.SanitizeTerminal(account.Backend))
 		writeStatusSource(output, "read", account.Read)
 		writeStatusSource(output, "write", account.Write)
 		route := account.Route
@@ -192,6 +232,11 @@ func (cc *cmdCtx) writeStatus(output io.Writer, report statusOutput) {
 		fmt.Fprintf(output, "  route: %s\n", route)
 		writeStatusCache(output, account.Cache)
 		switch {
+		case account.Backend == string(auth.BackendMCP):
+			fmt.Fprintf(output, "  addresses: %s\n", render.SanitizeTerminal(strings.Join(account.Addresses, ", ")))
+			if account.MCPRequests != nil {
+				fmt.Fprintf(output, "  mcp_requests: %d on %s (Pacific)\n", account.MCPRequests.Count, account.MCPRequests.Date)
+			}
 		case account.Profile.Email != "":
 			fmt.Fprintf(output, "  profile: %s\n", render.SanitizeTerminal(account.Profile.Email))
 		case account.Profile.message != "":

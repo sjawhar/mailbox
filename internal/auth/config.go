@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/mail"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -76,8 +78,20 @@ type CredentialSource struct {
 	ConfigKey   string
 }
 
+// Backend names the Gmail transport an account uses.
+type Backend string
+
+const (
+	// BackendREST calls the Gmail REST API. It is the default.
+	BackendREST Backend = "rest"
+	// BackendMCP calls Google's Gmail MCP server.
+	BackendMCP Backend = "mcp"
+)
+
 type AccountConfig struct {
 	Name             string
+	Backend          Backend
+	Addresses        []string // the account's own addresses; set only for BackendMCP
 	Read             *CredentialSource
 	Write            *CredentialSource
 	Send             *CredentialSource
@@ -99,6 +113,8 @@ type Config struct {
 }
 
 type rawAccount struct {
+	Backend                    *string   `toml:"backend"`
+	Addresses                  *[]string `toml:"addresses"`
 	ReadCredentialEnv          *string   `toml:"read_credential_env"`
 	ReadCredentialCmd          *[]string `toml:"read_credential_cmd"`
 	ReadInteractive            *bool     `toml:"read_interactive"`
@@ -179,7 +195,7 @@ func configPath() (string, bool, error) {
 func noConfig(defaultPath string) *Config {
 	return &Config{
 		DefaultPath:       defaultPath,
-		Accounts:          []*AccountConfig{{Name: "default"}},
+		Accounts:          []*AccountConfig{{Name: "default", Backend: BackendREST}},
 		CredentialTimeout: defaultCredentialTimeout,
 	}
 }
@@ -362,6 +378,11 @@ func tableOrder[V any](tables map[string]V, keys []toml.Key, parent string) []st
 }
 
 func compileAccount(configPath, name string, raw rawAccount) (*AccountConfig, error) {
+	backend, addresses, err := compileBackend(configPath, name, raw.Backend, raw.Addresses)
+	if err != nil {
+		return nil, err
+	}
+
 	read, err := compileCredentialSource(configPath, name, ClassRead, raw.ReadCredentialEnv, raw.ReadCredentialCmd, raw.ReadInteractive, nil)
 	if err != nil {
 		return nil, err
@@ -401,6 +422,8 @@ func compileAccount(configPath, name string, raw rawAccount) (*AccountConfig, er
 
 	return &AccountConfig{
 		Name:             name,
+		Backend:          backend,
+		Addresses:        addresses,
 		Read:             read,
 		Write:            write,
 		Send:             send,
@@ -409,6 +432,39 @@ func compileAccount(configPath, name string, raw rawAccount) (*AccountConfig, er
 		WritePassthrough: raw.WriteCredentialPassthrough,
 		SendPassthrough:  raw.SendCredentialPassthrough,
 	}, nil
+}
+
+// compileBackend validates accounts.<name>.backend and accounts.<name>.addresses.
+// A REST account reads its own addresses from the Gmail profile and send-as
+// settings, so only an MCP account, whose server has no tool for either,
+// lists them in config.
+func compileBackend(configPath, name string, backend *string, addresses *[]string) (Backend, []string, error) {
+	compiled := BackendREST
+	if backend != nil {
+		switch Backend(*backend) {
+		case BackendREST, BackendMCP:
+			compiled = Backend(*backend)
+		default:
+			return "", nil, configError(configPath, "accounts.%s.backend: must be %q or %q, got %q", name, BackendREST, BackendMCP, *backend)
+		}
+	}
+	key := fmt.Sprintf("accounts.%s.addresses", name)
+	if compiled == BackendREST {
+		if addresses != nil {
+			return "", nil, configError(configPath, "%s requires backend = %q; backend %q reads the account's addresses from Gmail", key, BackendMCP, BackendREST)
+		}
+		return compiled, nil, nil
+	}
+	if addresses == nil || len(*addresses) == 0 {
+		return "", nil, configError(configPath, "%s is required with backend = %q: list the account's own email addresses (Google's Gmail MCP server has no profile or send-as tool)", key, BackendMCP)
+	}
+	for _, address := range *addresses {
+		parsed, err := mail.ParseAddress(address)
+		if err != nil || parsed.Address != address {
+			return "", nil, configError(configPath, "%s: %q is not a bare email address", key, address)
+		}
+	}
+	return compiled, slices.Clone(*addresses), nil
 }
 
 type credentialPassthroughDeclaration struct {

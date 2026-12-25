@@ -13,6 +13,10 @@ import (
 type Draft struct {
 	ID      string   `json:"id"`
 	Message *Message `json:"message"`
+	// UnreadParts reports a draft whose attachments or other non-body parts
+	// the backend could not read, so Message holds only its headers and body.
+	// The Gmail MCP backend sets it when Google gives no raw form of a draft.
+	UnreadParts bool `json:"-"`
 }
 
 type createDraftRequest struct {

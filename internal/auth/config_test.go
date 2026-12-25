@@ -78,6 +78,11 @@ func TestLoadConfigParseContract(t *testing.T) {
 		{"read and send passthrough have ambiguous custody", "[accounts.a]\nread_credential_env = \"READ\"\nsend_credential_env = \"SEND\"\nread_credential_env_passthrough = [\"CUSTODY\"]\nsend_credential_env_passthrough = [\"CUSTODY\"]\n", "CUSTODY"},
 		{"send passthrough names deny-set var", "[accounts.a]\nread_credential_env = \"READ\"\nsend_credential_env_passthrough = [\"MAILBOX_TOKEN\"]\n", "accounts.a.send_credential_env_passthrough"},
 		{"send passthrough names a declared credential var", "[accounts.a]\nread_credential_env = \"READ\"\nsend_credential_env = \"SEND\"\nsend_credential_env_passthrough = [\"SEND\"]\n", "accounts.a.send_credential_env_passthrough"},
+		{"bad backend value", "[accounts.a]\nread_credential_env = \"V\"\nbackend = \"imap\"\n", "accounts.a.backend"},
+		{"mcp without addresses", "[accounts.a]\nread_credential_env = \"V\"\nbackend = \"mcp\"\n", "accounts.a.addresses"},
+		{"mcp with empty addresses", "[accounts.a]\nread_credential_env = \"V\"\nbackend = \"mcp\"\naddresses = []\n", "accounts.a.addresses"},
+		{"mcp address with display name", "[accounts.a]\nread_credential_env = \"V\"\nbackend = \"mcp\"\naddresses = [\"Me <me@example.com>\"]\n", "accounts.a.addresses"},
+		{"addresses on a rest account", "[accounts.a]\nread_credential_env = \"V\"\naddresses = [\"me@example.com\"]\n", "accounts.a.addresses"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -126,6 +131,41 @@ func TestLoadConfigValid(t *testing.T) {
 	personal, _ := cfg.Account("personal")
 	if personal.Read.Kind != SourceEnv || personal.Read.EnvVar != "ACME_OAUTH_JSON" || personal.Write != nil {
 		t.Fatalf("personal = %+v", personal)
+	}
+}
+
+func TestLoadConfigBackend(t *testing.T) {
+	writeConfig(t, `
+default_account = "work"
+[accounts.work]
+read_credential_env = "WORK_TOKEN"
+[accounts.explicit]
+backend = "rest"
+read_credential_env = "EXPLICIT_TOKEN"
+[accounts.personal]
+backend = "mcp"
+addresses = ["me@example.com", "alias@example.com"]
+read_credential_env = "PERSONAL_TOKEN"
+`)
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"work", "explicit"} {
+		acct, _ := cfg.Account(name)
+		if acct.Backend != BackendREST || acct.Addresses != nil {
+			t.Fatalf("%s backend = %q addresses = %v, want rest without addresses", name, acct.Backend, acct.Addresses)
+		}
+	}
+	personal, _ := cfg.Account("personal")
+	if personal.Backend != BackendMCP || len(personal.Addresses) != 2 || personal.Addresses[0] != "me@example.com" || personal.Addresses[1] != "alias@example.com" {
+		t.Fatalf("personal backend = %q addresses = %v, want mcp with both addresses in order", personal.Backend, personal.Addresses)
+	}
+}
+
+func TestNoConfigAccountUsesRESTBackend(t *testing.T) {
+	if got := noConfig("/tmp/none/config.toml").Accounts[0].Backend; got != BackendREST {
+		t.Fatalf("implicit default account backend = %q, want rest", got)
 	}
 }
 
