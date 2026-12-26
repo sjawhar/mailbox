@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -29,15 +30,25 @@ func (b *synchronizedBuffer) String() string {
 	return b.buf.String()
 }
 
+// skipOutsideCI skips t, or fails it where CI is set: CI runs go test
+// without -v, so a skipped row would read as a passing job.
+func skipOutsideCI(t *testing.T, reason string) {
+	t.Helper()
+	if os.Getenv("CI") != "" {
+		t.Fatal(reason + "; CI must run this row")
+	}
+	t.Skip(reason)
+}
+
 // TestMCPAccountTUIUsesRESTAndOneShotUsesMCP runs the TUI in a PTY that
 // util-linux script opens, since CI runners have no tmux.
 func TestMCPAccountTUIUsesRESTAndOneShotUsesMCP(t *testing.T) {
 	script, err := exec.LookPath("script")
 	if err != nil {
-		t.Skip("script is not installed")
+		skipOutsideCI(t, "script is not installed")
 	}
 	if version, _ := exec.Command(script, "--version").Output(); !bytes.Contains(version, []byte("util-linux")) {
-		t.Skip("script is not util-linux's (BSD script has no -c)")
+		skipOutsideCI(t, "script is not util-linux's (BSD script has no -c)")
 	}
 	binary := buildMailbox(t)
 	rest := newFakeGmail(t)
