@@ -201,6 +201,9 @@ func PrintHelp(output io.Writer) {
 		fmt.Fprintf(output, "  %-12s %s\n", command.name, command.description)
 	}
 	fmt.Fprintln(output, "")
+	fmt.Fprintln(output, "In a terminal, mailbox with no command opens the interactive interface.")
+	fmt.Fprintln(output, "The interface uses Gmail's REST API for every account, backend \"mcp\" included.")
+	fmt.Fprintln(output, "")
 	fmt.Fprintln(output, "output formats: "+outputFormats)
 	fmt.Fprintln(output, "")
 	fmt.Fprintln(output, idSemantics)
