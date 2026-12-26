@@ -27,10 +27,7 @@ func Run(cfg *auth.Config, initial *auth.AccountConfig, startFilter string) erro
 	if err != nil {
 		return err
 	}
-	account, err := newAccountCtx(cfg, initial)
-	if err != nil {
-		return err
-	}
+	account := newAccountCtx(cfg, initial)
 	model := newApp(account)
 	model.filterIndex = filterIndex
 	model.loading = true
@@ -70,7 +67,7 @@ type accountCtx struct {
 	labelNameByID   map[string]string
 }
 
-var newAccountCtx = func(cfg *auth.Config, acct *auth.AccountConfig) (*accountCtx, error) {
+var newAccountCtx = func(cfg *auth.Config, acct *auth.AccountConfig) *accountCtx {
 	source := auth.NewSource(cfg, acct)
 	writeCredentials := source.WriteCredentials()
 	sendCredentials := source.SendCredentials()
@@ -112,7 +109,7 @@ var newAccountCtx = func(cfg *auth.Config, acct *auth.AccountConfig) (*accountCt
 		takeDiagnostic: func(class auth.Class) string {
 			return unlockStatusNote(source.TakeDiagnostic(class))
 		},
-	}, nil
+	}
 }
 
 type viewState int
@@ -847,15 +844,7 @@ func (m app) switchAccount() (tea.Model, tea.Cmd) {
 	target := m.cfg.Accounts[(index+1)%len(m.cfg.Accounts)]
 	account, exists := m.contexts[target.Name]
 	if !exists {
-		var err error
-		account, err = newAccountCtx(m.cfg, target)
-		if err != nil {
-			m.status = render.SanitizeTerminal(err.Error()) +
-				" — provision: set accounts." + render.SanitizeTerminal(target.Name) +
-				".read_credential_cmd/_env (config: " + render.SanitizeTerminal(m.cfg.Path) + ")"
-			m.statusError = true
-			return m, nil
-		}
+		account = newAccountCtx(m.cfg, target)
 		m.contexts[target.Name] = account
 	}
 	pendingWrite := m.pending != nil || m.pendingDraft != nil

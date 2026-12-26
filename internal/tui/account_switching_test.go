@@ -42,9 +42,9 @@ func TestTabCyclesAccountsInDeclarationOrder(t *testing.T) {
 	originalFactory := newAccountCtx
 	t.Cleanup(func() { newAccountCtx = originalFactory })
 	var constructed []string
-	newAccountCtx = func(cfg *auth.Config, acct *auth.AccountConfig) (*accountCtx, error) {
+	newAccountCtx = func(cfg *auth.Config, acct *auth.AccountConfig) *accountCtx {
 		constructed = append(constructed, acct.Name)
-		return testAccountCtx(cfg, acct, apis[acct.Name]), nil
+		return testAccountCtx(cfg, acct, apis[acct.Name])
 	}
 
 	for _, want := range []string{"personal", "receipts", "work"} {
@@ -90,9 +90,9 @@ func TestTabUnderEnvTokenIsNoOpWithNotice(t *testing.T) {
 	originalFactory := newAccountCtx
 	t.Cleanup(func() { newAccountCtx = originalFactory })
 	factoryCalls := 0
-	newAccountCtx = func(*auth.Config, *auth.AccountConfig) (*accountCtx, error) {
+	newAccountCtx = func(*auth.Config, *auth.AccountConfig) *accountCtx {
 		factoryCalls++
-		return nil, nil
+		return nil
 	}
 
 	model, command := update(t, model, key("tab"))

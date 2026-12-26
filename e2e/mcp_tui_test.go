@@ -105,12 +105,7 @@ func TestMCPAccountTUIUsesRESTAndOneShotUsesMCP(t *testing.T) {
 			t.Fatalf("TUI exited before listing: %v; output: %s", err, output.String())
 		default:
 		}
-		listed := false
-		for _, call := range rest.recordedCalls() {
-			if call.Method == http.MethodGet && call.Path == "/gmail/v1/users/me/threads" {
-				listed = true
-			}
-		}
+		listed := len(callsTo(rest, http.MethodGet, "/gmail/v1/users/me/threads")) > 0
 		if listed && strings.Contains(output.String(), "PTY smoke") {
 			break
 		}

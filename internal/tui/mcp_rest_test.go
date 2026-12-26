@@ -32,10 +32,7 @@ func TestMCPAccountOpensOnREST(t *testing.T) {
 	t.Setenv("MAILBOX_GMAIL_BASE_URL", server.URL)
 	t.Setenv("MAILBOX_CACHE_DIR", t.TempDir())
 	acct := mcpAccount("personal")
-	ctx, err := newAccountCtx(testConfigWithAccounts(acct), acct)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ctx := newAccountCtx(testConfigWithAccounts(acct), acct)
 	model := newApp(ctx)
 	model.loading = true
 	model = drainCommands(t, model, model.Init())
