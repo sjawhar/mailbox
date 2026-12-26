@@ -60,6 +60,8 @@ Run `mailbox` without a subcommand in a terminal to open the interactive TUI. Fo
 
 Run `mailbox` in a terminal to open the split-pane TUI. Start in a named-filter view with `mailbox --filter github`; `f` then cycles none and each configured filter in declaration order, refetching the listing each time.
 
+The TUI uses the Gmail REST API for every account, `backend = "mcp"` included.
+
 | Key | Action |
 | --- | --- |
 | `v` | Enter select mode. Selected rows display a marker column. |
@@ -178,7 +180,7 @@ fallback to a bare token. A bare token with leading whitespace is invalid.
 | `write_label`, `send_label` | Optional label shown by the TUI while a credential command is awaiting approval. |
 | `credential_env_passthrough` | Per-account allow-list restored to every credential class for that account after scrubbing. Use it only for genuinely shared helper material. |
 | `read_credential_env_passthrough`, `write_credential_env_passthrough`, `send_credential_env_passthrough` | Per-account, class-private allow-lists restored only to that class's credential command. A name cannot appear in the shared list and a class list, or in two class lists. |
-| `backend` | `"rest"` (the default) calls Gmail's REST API; `"mcp"` calls Google's Gmail MCP server. See [Gmail MCP backend](#gmail-mcp-backend). |
+| `backend` | For one-shot commands, `"rest"` (the default) calls Gmail's REST API; `"mcp"` calls Google's Gmail MCP server. See [Gmail MCP backend](#gmail-mcp-backend). |
 | `addresses` | The account's own email addresses. Required for, and allowed only on, a `backend = "mcp"` account. |
 
 The configured credential helper, not the invoking surface, is responsible for
@@ -212,7 +214,7 @@ Rules in one filter must all match one message; a thread matches if any of its m
 
 ### Gmail MCP backend
 
-An account with `backend = "mcp"` makes every Gmail call through Google's Gmail MCP server, `https://gmailmcp.googleapis.com/mcp/v1`, and none to `gmail.googleapis.com`. It keeps the same credential commands and classes as the REST backend (see [Authentication](#authentication)): each command uses the class it uses on REST, so a write command such as `label` makes its reads with the write credential too, and only `send_message` uses the send credential. Each OAuth client must be one Google accepts for MCP calls (an agent-marked client in a project with the Gmail MCP service on).
+An account with `backend = "mcp"` makes every Gmail call of a one-shot command through Google's Gmail MCP server, `https://gmailmcp.googleapis.com/mcp/v1`, and none to `gmail.googleapis.com`. The TUI uses the Gmail REST API for every account, MCP accounts included, with the account's credential commands and classes. The MCP backend keeps the same credential commands and classes as the REST backend (see [Authentication](#authentication)): each command uses the class it uses on REST, so a write command such as `label` makes its reads with the write credential too, and only `send_message` uses the send credential. Each OAuth client must be one Google accepts for MCP calls (an agent-marked client in a project with the Gmail MCP service on).
 
 ```toml
 [accounts.personal]
@@ -229,7 +231,7 @@ What works: `inbox`, `search`, `read`, `open`, `archive`, `mark`, `label add|rm`
 | --- | --- |
 | `attachment` | Refused: the MCP server has no attachment download tool. |
 | `trash` | Refused: Google's `trash_thread` asks a person to approve every call. |
-| TUI | Refused: the TUI supports only the REST backend; Tab skips MCP accounts. |
+| TUI | Uses the REST API (`gmail.googleapis.com`) with the account's credential commands; Tab includes MCP accounts. |
 | Listings and `--filter` | A listing reads at most the 5 newest messages of each thread, so a filter can miss a match in an older message. The server gives no `List-ID` header, so a `list` rule never matches. |
 | `send --reply` | mailbox reads the replied-to message in raw form to resolve recipients and the refusal rules (R6 included), then sends with `send_message` in the reply's thread, with the previewed `Re:` subject and exactly the previewed `To`, `Cc` and `Bcc`. The reply carries no `In-Reply-To` or `References`: it threads in the sender's own Gmail, but a recipient whose mail app threads by those headers sees a new conversation. The preview shows no threading headers and, like the send output, warns of this. Google gives no raw form of a message with attachments, inline images or other non-body parts: such a reply is refused unless it names its recipients with `--to` or `--cc`. A reply whose resolved `To` is empty is refused, because Google fills the empty `To` of a reply draft. |
 | `send --reply --save-draft` | Google appends the quoted original to the draft's body. Like a sent reply, the draft carries no `In-Reply-To` or `References`; its output shows neither and warns of both the quote and their absence. |

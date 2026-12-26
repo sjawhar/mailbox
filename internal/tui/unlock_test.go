@@ -41,10 +41,7 @@ func TestUnlockForceAbandonKillsProcessGroup(t *testing.T) {
 		ConfigKey:   "accounts.work.write_credential_cmd",
 	}
 	cfg := testConfigWithAccounts(acct)
-	ctx, err := newAccountCtx(cfg, acct)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ctx := newAccountCtx(cfg, acct)
 	ctx.api = &fakeAPI{threads: testThreads(1), attachments: make(map[string][]byte)}
 	model := newApp(ctx)
 	model.list.rows = testThreads(1)

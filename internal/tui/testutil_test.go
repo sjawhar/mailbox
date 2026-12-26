@@ -266,11 +266,11 @@ func switchToPersonal(t *testing.T, model app, api gmailAPI) app {
 	t.Helper()
 	originalFactory := newAccountCtx
 	t.Cleanup(func() { newAccountCtx = originalFactory })
-	newAccountCtx = func(cfg *auth.Config, acct *auth.AccountConfig) (*accountCtx, error) {
+	newAccountCtx = func(cfg *auth.Config, acct *auth.AccountConfig) *accountCtx {
 		if acct.Name != "personal" {
 			t.Fatalf("factory account = %q, want personal", acct.Name)
 		}
-		return testAccountCtx(cfg, acct, api), nil
+		return testAccountCtx(cfg, acct, api)
 	}
 	model, command := update(t, model, key("tab"))
 	if command == nil {

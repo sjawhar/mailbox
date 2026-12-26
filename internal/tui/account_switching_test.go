@@ -42,9 +42,9 @@ func TestTabCyclesAccountsInDeclarationOrder(t *testing.T) {
 	originalFactory := newAccountCtx
 	t.Cleanup(func() { newAccountCtx = originalFactory })
 	var constructed []string
-	newAccountCtx = func(cfg *auth.Config, acct *auth.AccountConfig) (*accountCtx, error) {
+	newAccountCtx = func(cfg *auth.Config, acct *auth.AccountConfig) *accountCtx {
 		constructed = append(constructed, acct.Name)
-		return testAccountCtx(cfg, acct, apis[acct.Name]), nil
+		return testAccountCtx(cfg, acct, apis[acct.Name])
 	}
 
 	for _, want := range []string{"personal", "receipts", "work"} {
@@ -90,9 +90,9 @@ func TestTabUnderEnvTokenIsNoOpWithNotice(t *testing.T) {
 	originalFactory := newAccountCtx
 	t.Cleanup(func() { newAccountCtx = originalFactory })
 	factoryCalls := 0
-	newAccountCtx = func(*auth.Config, *auth.AccountConfig) (*accountCtx, error) {
+	newAccountCtx = func(*auth.Config, *auth.AccountConfig) *accountCtx {
 		factoryCalls++
-		return nil, nil
+		return nil
 	}
 
 	model, command := update(t, model, key("tab"))
@@ -121,55 +121,12 @@ func mcpAccount(name string) *auth.AccountConfig {
 	return acct
 }
 
-func TestRunRefusesMCPAccount(t *testing.T) {
-	acct := mcpAccount("personal")
-	err := Run(testConfigWithAccounts(acct), acct, "")
-	if err == nil || !strings.Contains(err.Error(), `account "personal" uses backend "mcp"`) || !strings.Contains(err.Error(), "the TUI supports only the REST backend") {
-		t.Fatalf("Run error = %v, want the MCP refusal", err)
-	}
-	if ctx, err := newAccountCtx(testConfigWithAccounts(acct), acct); ctx != nil || err == nil {
-		t.Fatalf("newAccountCtx = %v, %v; want no context for an MCP account", ctx, err)
-	}
-}
-
-func TestTabSkipsMCPAccountsAndNamesThem(t *testing.T) {
-	cfg := testConfigWithAccounts(testAccount("work"), mcpAccount("personal"), testAccount("receipts"))
-	model := newTestModelWithConfig(cfg, "work", &fakeAPI{threads: testThreads(1), attachments: make(map[string][]byte)})
-	originalFactory := newAccountCtx
-	t.Cleanup(func() { newAccountCtx = originalFactory })
-	var constructed []string
-	newAccountCtx = func(cfg *auth.Config, acct *auth.AccountConfig) (*accountCtx, error) {
-		constructed = append(constructed, acct.Name)
-		return testAccountCtx(cfg, acct, &fakeAPI{attachments: make(map[string][]byte)}), nil
-	}
-
-	model, command := update(t, model, key("tab"))
-	if model.account != "receipts" || command == nil {
-		t.Fatalf("active account = %q, command = %v; want receipts", model.account, command)
-	}
-	if !reflect.DeepEqual(constructed, []string{"receipts"}) {
-		t.Fatalf("constructed = %q, want no context for the MCP account", constructed)
-	}
-	if !strings.Contains(model.status, "personal") || !strings.Contains(model.status, "the TUI supports only the REST backend") {
-		t.Fatalf("status = %q, want the skipped MCP account named", model.status)
-	}
-}
-
-func TestTabRefusesWhenEveryOtherAccountIsMCP(t *testing.T) {
+func TestTabSwitchesToMCPAccount(t *testing.T) {
 	cfg := testConfigWithAccounts(testAccount("work"), mcpAccount("personal"))
 	model := newTestModelWithConfig(cfg, "work", &fakeAPI{threads: testThreads(1), attachments: make(map[string][]byte)})
-	originalFactory := newAccountCtx
-	t.Cleanup(func() { newAccountCtx = originalFactory })
-	newAccountCtx = func(*auth.Config, *auth.AccountConfig) (*accountCtx, error) {
-		t.Fatal("Tab constructed a context for an MCP account")
-		return nil, nil
-	}
-
-	model, command := update(t, model, key("tab"))
-	if command != nil || model.account != "work" {
-		t.Fatalf("account = %q, command = %v; want no switch", model.account, command)
-	}
-	if !model.statusError || !strings.Contains(model.status, "personal") || !strings.Contains(model.status, "the TUI supports only the REST backend") {
-		t.Fatalf("status = %q (error %v), want the MCP refusal", model.status, model.statusError)
+	personal := &fakeAPI{attachments: make(map[string][]byte)}
+	model = switchToPersonal(t, model, personal)
+	if model.account != "personal" || model.ctx.api != personal {
+		t.Fatalf("active account = %q, context = %#v; want personal", model.account, model.ctx)
 	}
 }

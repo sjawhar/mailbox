@@ -13,13 +13,18 @@ import (
 )
 
 func TestStandardViewsMatchCapturedBaseline(t *testing.T) {
+	// The hashes were captured in UTC, and the rows render in time.Local.
+	originalLocal := time.Local
+	time.Local = time.UTC
+	t.Cleanup(func() { time.Local = originalLocal })
+
 	t.Setenv("GLAMOUR_STYLE", "dark")
 
 	// Fixture InternalDates sit at epoch 1788000000000 (2026-08-29 UTC). The
 	// date column renders relative to "now" (today → clock time), so hashing
 	// against the real clock drifts at midnight. Pin the clock to the
 	// fixtures' day — the convention the sibling tests already use.
-	baselineNow := time.Date(2026, time.August, 29, 23, 59, 0, 0, time.Local)
+	baselineNow := time.Date(2026, time.August, 29, 23, 59, 0, 0, time.UTC)
 	rows := testThreads(2)
 	model, _ := newTestApp(rows)
 	labelRows := testThreads(1)
